@@ -162,6 +162,47 @@ class ExplorationTests(unittest.TestCase):
         self.assertTrue(w.running)
         self.assertEqual(w.difficulty, '伝説級')
 
+    def test_real_centered_expert_card_is_selected_after_step_up_levels(self):
+        self.rows = json.loads((FIXTURES / 'expert-difficulty-card.json').read_text())
+        self.worker.exhausted_difficulties.update(('初級', '中級', '上級'))
+        self.worker.step()
+        self.assertEqual(self.worker.difficulty, 'エキスパートバトル')
+        self.worker.tap.assert_called_once_with(.4984, .7231, '難易度を選択')
+        self.assertTrue(self.worker.running)
+
+    def test_new_centered_battle_type_works_without_step_up_heading(self):
+        self.rows = [self.row('伝説バトル', y=.6), self.row('0/20', y=.65)]
+        self.worker.step()
+        self.assertEqual(self.worker.difficulty, '伝説バトル')
+        self.worker.tap.assert_called_once()
+
+    def test_expert_battle_list_uses_same_unclaimed_reward_selection(self):
+        self.rows = [self.row('エキスパートバトル', y=.278),
+                     self.row('エキスパンション', x=.83, y=.33),
+                     self.row('テストデッキ', x=.66)]
+        self.worker.reward_color.return_value = .1
+        self.worker.step()
+        self.assertIn('テストデッキ', self.worker.selected)
+        self.worker.tap.assert_called_once()
+
+    def test_unread_centered_card_prevents_false_completion(self):
+        self.rows = [self.row('ステップアップバトル'), self.row('上級', x=.7, y=.4),
+                     self.row('エキスパートバトル', y=.7)]
+        self.worker.exhausted_difficulties.add('上級')
+        self.worker.step()
+        self.worker.step()
+        with self.assertRaisesRegex(RuntimeError, '探索完了とは判定していません'):
+            self.worker.step()
+        self.assertTrue(self.worker.running)
+
+    def test_moving_labels_are_not_treated_as_end_of_difficulty_list(self):
+        self.worker.exhausted_difficulties.add('上級')
+        for y in (.7, .6, .5):
+            self.rows = [self.row('ステップアップバトル'), self.row('上級', x=.7, y=y)]
+            self.worker.step()
+        self.assertTrue(self.worker.running)
+        self.assertEqual(self.worker.difficulty_stalls, 0)
+
     def test_new_series_is_visited_after_a_and_b(self):
         w = self.worker
         w.series_initialized = True

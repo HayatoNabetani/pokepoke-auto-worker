@@ -298,12 +298,33 @@ class Worker:
         self.deck_read_failures = 0
 
     def difficulty_rows(self):
-        # Difficulty names are labels in the right-hand badge of each card.
-        # Read the labels rather than assuming a fixed number or list of names.
-        return sorted((r for r in self.rows if .62 < r['x'] < .9 and .2 < r['y'] < .85
-                       and '/' not in normalized(r['text'])
-                       and any(c.isalpha() for c in normalized(r['text']))),
-                      key=lambda r: r['y'])
+        # Ordinary levels have right-hand badges; additional battle types can
+        # instead have a centered card title, followed by completion counts.
+        badges = [r for r in self.rows if .62 < r['x'] < .9 and .2 < r['y'] < .85
+                  and '/' not in normalized(r['text'])
+                  and not normalized(r['text']).endswith('バトル')
+                  and any(c.isalpha() for c in normalized(r['text']))]
+        return sorted(badges + self.difficulty_card_titles(), key=lambda r: r['y'])
+
+    def difficulty_card_titles(self, confirm_counts=True):
+        titles = [r for r in self.rows if .3 < r['x'] < .85 and .2 < r['y'] < .85
+                  and normalized(r['text']).endswith('バトル')
+                  and 'ステップアップ' not in normalized(r['text'])]
+        if not confirm_counts:
+            return titles
+        counts = [r for r in self.rows if .38 < r['x'] < .9 and r['y'] < .83
+                  and re.search(r'\d+/\d+', normalized(r['text']))]
+        return [title for title in titles if any(0 < count['y'] - title['y'] < .09 for count in counts)]
+
+    @staticmethod
+    def difficulty_view(rows):
+        # The same labels can remain visible while their cards are scrolling.
+        return tuple((normalized(r['text']), round(r['y'], 2)) for r in rows)
+
+    def battle_list_visible(self):
+        return bool(self.find('エキスパンション') and (
+            self.find('ステップアップ') or any(
+                normalized(r['text']).endswith('バトル') and r['y'] < .32 for r in self.rows)))
 
     def step(self):
         try:
@@ -370,7 +391,7 @@ class Worker:
             return 3
 
         if not self.in_battle and self.limit_reached():
-            if self.find('エキスパンション') and self.find('ステップアップ'):
+            if self.battle_list_visible():
                 self.log('battle_limit_reached')
                 self.running = False
                 return 0
@@ -489,7 +510,7 @@ class Worker:
                 self.swipe()
             return 2
 
-        if self.find('ステップアップ') and self.find('エキスパンション'):
+        if self.battle_list_visible():
             if self.resume_navigation_needed:
                 self.resume_navigation_needed = False
                 self.tap(.5, .855, '保存した難易度から再開するため一覧へ戻る')
@@ -534,17 +555,22 @@ class Worker:
             self.tap_text(self.find('ステップアップ', ymin=.55), 'ステップアップバトルへ')
             return 2
 
-        if self.find('ステップアップ'):
+        if self.find('ステップアップ') or self.difficulty_card_titles(confirm_counts=False):
             visible = []
             rows = self.difficulty_rows()
-            if not rows:
+            raw_cards = self.difficulty_card_titles(confirm_counts=False)
+            confirmed = {normalized(r['text']) for r in self.difficulty_card_titles()}
+            unread_cards = any(normalized(r['text']) not in confirmed for r in raw_cards)
+            if not rows or unread_cards:
                 self.difficulty_read_failures += 1
                 if self.difficulty_read_failures >= 3:
                     raise RuntimeError('難易度一覧を読めないため停止しました。探索完了とは判定していません。')
+                if unread_cards:
+                    self.swipe()
                 return 3
             self.difficulty_read_failures = 0
             if self.restart_difficulty_scan and not self.resume_difficulty:
-                fingerprint = tuple(normalized(r['text']) for r in rows)
+                fingerprint = self.difficulty_view(rows)
                 self.top_stalls = self.top_stalls + 1 if fingerprint == self.top_fingerprint else 0
                 self.top_fingerprint = fingerprint
                 if self.top_stalls < 2:
@@ -559,7 +585,7 @@ class Worker:
                     self.resume_navigation_needed = False
                     self.restart_difficulty_scan = True
                 else:
-                    fingerprint = tuple(normalized(r['text']) for r in rows)
+                    fingerprint = self.difficulty_view(rows)
                     self.resume_stalls = self.resume_stalls + 1 if fingerprint == self.resume_fingerprint else 0
                     self.resume_fingerprint = fingerprint
                     if self.resume_stalls < 2:
@@ -586,7 +612,7 @@ class Worker:
                     self.log('difficulty_selected', difficulty=difficulty)
                     self.tap_text(row, '難易度を選択')
                     return 2
-            fingerprint = tuple(visible)
+            fingerprint = self.difficulty_view(rows)
             self.difficulty_stalls = self.difficulty_stalls + 1 if fingerprint == self.difficulty_fingerprint else 0
             self.difficulty_fingerprint = fingerprint
             if visible and self.difficulty_stalls >= 2:
