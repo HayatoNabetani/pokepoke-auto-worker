@@ -64,6 +64,7 @@ if [ ! -x "$POKEPOKE_OCR" ] || [ ocr.swift -nt "$POKEPOKE_OCR" ]; then
 fi
 ensure_services() {
 local force="${1:-0}"
+local wda_result
 if [ "$force" = 1 ]; then
   stop_child "$forward_pid"
   forward_pid=""
@@ -93,9 +94,10 @@ if ! curl --max-time 3 -fsS http://127.0.0.1:8100/status >/dev/null 2>&1; then
     exit 1
   fi
   echo '{"event":"wda_runner_start"}'
+  wda_result="logs/wda-$(date +%Y%m%d-%H%M%S)-${recovery_attempt:-0}.xcresult"
   xcodebuild test-without-building -xctestrun "$WDA_TESTRUN" \
     -destination "id=$IPHONE_UDID" \
-    -resultBundlePath "$PWD/logs/wda-$(date +%Y%m%d-%H%M%S)-${recovery_attempt:-0}.xcresult" \
+    -resultBundlePath "$PWD/$wda_result" \
     >"$wda_log" 2>&1 &
   wda_pid=$!
   ready=0
@@ -105,7 +107,14 @@ if ! curl --max-time 3 -fsS http://127.0.0.1:8100/status >/dev/null 2>&1; then
       break
     fi
     if ! kill -0 "$wda_pid" 2>/dev/null; then
-      echo "WebDriverAgentの起動に失敗しました。logs/wda.logを確認してください。" >&2
+      echo "WebDriverAgentの起動に失敗しました。Xcodeのテスト結果 $wda_result を確認してください。" >&2
+      if [ -d "$wda_result" ] && xcrun xcresulttool get test-results summary --path "$wda_result" 2>/dev/null \
+          | grep -Fi 'Developer App Certificate is not trusted' >/dev/null; then
+        echo 'iPhoneが開発元を検証できませんでした。iPhoneのインターネット接続を確認して再試行してください。' >&2
+        echo '「設定」→「一般」→「VPNとデバイス管理」に開発元が表示される場合は、信頼状態も確認してください。' >&2
+      elif [ "$wda_log" != /dev/null ]; then
+        echo "$wda_log も確認してください。" >&2
+      fi
       exit 1
     fi
     sleep 2

@@ -99,3 +99,14 @@ raise SystemExit(75 if os.getenv('TEST_ALWAYS_FAIL') == '1' or n == 1
         self.assertEqual(result.returncode, 1)
         self.assertEqual(len(self.calls('device.py')), 1)
         self.assertNotIn('wda_service_restart', result.stdout)
+
+    def test_untrusted_wda_reports_verification_steps_from_xcode_result(self):
+        self.command('curl', 'exit 1')
+        self.command('xcodebuild', 'mkdir -p "${!#}"\nexit 65')
+        self.command('xcrun', 'echo "The Developer App Certificate is not trusted: example identity"')
+        result = self.run_start()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertRegex(result.stderr, r'logs/wda-\d+-\d+-0\.xcresult')
+        self.assertIn('インターネット接続を確認', result.stderr)
+        self.assertIn('「VPNとデバイス管理」に開発元が表示される場合', result.stderr)
+        self.assertNotIn('example identity', result.stderr)
