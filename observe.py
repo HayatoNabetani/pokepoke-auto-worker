@@ -2,11 +2,17 @@
 import base64
 import json
 import os
+import re
 import subprocess
+import unicodedata
 from pathlib import Path
 from iphone import request
 
 ROOT = Path(__file__).resolve().parent
+
+
+def normalized(text):
+    return re.sub(r'\s+', '', unicodedata.normalize('NFKC', text))
 
 
 def observe(path=None):

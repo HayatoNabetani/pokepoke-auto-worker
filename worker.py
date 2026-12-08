@@ -1,26 +1,23 @@
 #!/usr/bin/env python3
-"""Run solo step-up battles using screenshot OCR and observed reward icons."""
+"""Run solo battles using screenshot OCR and the game's reward display."""
 import argparse
 import json
 import os
 import re
 import signal
 import time
-import unicodedata
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
 from iphone import request, SESSION_FILE, WDAConnectionError
-from observe import observe, ROOT
+from observe import normalized, observe, ROOT
 from exploration import ExpansionCatalog
 from device import Device
 from progress import ProgressFile
-
-
-def normalized(text):
-    return re.sub(r'\s+', '', unicodedata.normalize('NFKC', text))
+from random_battle import RandomBattle
+from step_up import StepUp
 
 
 def reward_color_fraction(image):
@@ -37,6 +34,8 @@ class Worker:
         self.session = SESSION_FILE.read_text().strip()
         self.prefix = '/session/' + self.session
         self.device = Device(self.session)
+        self.random_battle = RandomBattle()
+        self.step_up = StepUp()
         self.running = True
         self.battles = 0
         self.wins = 0
@@ -193,14 +192,14 @@ class Worker:
     def tap_text(self, row, reason):
         self.tap(row['x'], row['y'], reason)
 
-    def swipe(self, reverse=False):
+    def swipe(self, reverse=False, *, top=360, bottom=680):
         request('POST', self.prefix + '/actions', {'actions': [{
             'type': 'pointer', 'id': 'finger', 'parameters': {'pointerType': 'touch'},
             'actions': [
-                {'type': 'pointerMove', 'duration': 0, 'x': 280, 'y': 360 if reverse else 680},
+                {'type': 'pointerMove', 'duration': 0, 'x': 280, 'y': top if reverse else bottom},
                 {'type': 'pointerDown', 'button': 0},
                 {'type': 'pause', 'duration': 100},
-                {'type': 'pointerMove', 'duration': 650, 'x': 280, 'y': 680 if reverse else 360},
+                {'type': 'pointerMove', 'duration': 650, 'x': 280, 'y': bottom if reverse else top},
                 {'type': 'pointerUp', 'button': 0}]}]})
         time.sleep(2)
 
@@ -250,12 +249,12 @@ class Worker:
         self.log('returning_to_home', reason=reason, attempt=self.home_recoveries)
         self.tap(.125, .932, 'ホーム画面へ戻ってひとりでバトルを再開')
 
-    def battle_rows(self):
+    def battle_rows(self, *, ymin=.36, ymax=.78):
         """Join adjacent title lines before searching for the word デッキ."""
         candidates = []
         for row in self.rows:
             text = normalized(row['text'])
-            if not (.35 < row['x'] < .95 and .36 < row['y'] < .78):
+            if not (.35 < row['x'] < .95 and ymin < row['y'] < ymax):
                 continue
             # Exclude challenge counts and small icon annotations such as F/EXP.
             japanese = re.search(r'[\u3040-\u30ff\u3400-\u9fff]', text)
@@ -332,6 +331,34 @@ class Worker:
         finally:
             self.save_progress()
 
+    def start_auto_battle(self, battle, mode=None, selected=None):
+        off = self.find('OFF', ymin=.85, exact=True)
+        on = self.find('ON', ymin=.85, exact=True)
+        if off:
+            self.tap_text(off, 'オートONへ切り替え')
+            return 1
+        if not on:
+            raise RuntimeError('オートONを確認できないため、対戦を開始しませんでした。')
+        if self.limit_reached():
+            self.log('battle_limit_reached')
+            self.running = False
+            return 0
+        if selected is not None:
+            self.selected = selected
+        # The tap may reach the phone even if its reply is lost. Account for
+        # the result when a fresh screen confirms that a battle started.
+        self.result_recorded = False
+        self.reward_recorded = False
+        self.tap_text(battle, 'オート対戦開始')
+        self.battles += 1
+        self.new_battles += 1
+        self.resume_battle = False
+        self.in_battle = True
+        self.battle_since = time.monotonic()
+        self.log('battle_started', count=self.battles, selected=self.selected, mode=mode)
+        self.exploration_actions = 0
+        return 8
+
     def step_screen(self):
         if self.device.unlock():
             self.device.activate()
@@ -390,6 +417,25 @@ class Worker:
             self.return_home('ランクマッチの待機画面から探索へ戻る')
             return 3
 
+        solo = self.find('ひとりで', ymin=.5, ymax=.72)
+        random = self.find('ランダムバトル', ymin=.7, ymax=.84, exact=True)
+        stepup = self.find('ステップアップバトル', ymin=.7, ymax=.84, exact=True)
+        if solo and random and stepup:
+            if self.limit_reached():
+                self.log('battle_limit_reached')
+                self.running = False
+                return 0
+            if self.step_up.complete or self.random_battle.season:
+                self.tap_text(random, 'ランダムバトルの報酬一覧へ')
+            else:
+                self.tap_text(stepup, 'ステップアップバトルの一覧へ')
+            return 2
+
+        for mode in (self.random_battle, self.step_up):
+            delay = mode.handle(self)
+            if delay is not None:
+                return delay
+
         if not self.in_battle and self.limit_reached():
             if self.battle_list_visible():
                 self.log('battle_limit_reached')
@@ -404,32 +450,7 @@ class Worker:
                     self.failed[self.selected] = 2
                 self.tap(.5, .915, '初回報酬が表示されないため一覧へ戻る')
                 return 2
-            off = self.find('OFF', ymin=.85)
-            on = self.find('ON', ymin=.85, exact=True)
-            if off:
-                self.tap_text(off, 'オートONへ切り替え')
-                return 1
-            if not on:
-                raise RuntimeError('オートONを確認できないため、対戦を開始しませんでした。')
-            if self.limit_reached():
-                self.running = False
-                return 0
-            # The start tap can reach the phone even if its response is lost.
-            # Prepare result bookkeeping before sending it, then use the next
-            # screenshot to determine whether a battle actually began.
-            self.result_recorded = False
-            self.reward_recorded = False
-            self.tap_text(battle, 'オート対戦開始')
-            self.battles += 1
-            self.new_battles += 1
-            self.resume_battle = False
-            self.in_battle = True
-            self.battle_since = time.monotonic()
-            self.result_recorded = False
-            self.reward_recorded = False
-            self.log('battle_started', count=self.battles, selected=self.selected)
-            self.exploration_actions = 0
-            return 8
+            return self.start_auto_battle(battle)
 
         if self.find('エキスパンション選択'):
             if self.resume_navigation_needed:
@@ -671,7 +692,7 @@ class Worker:
                 self.resume_battle = False
                 if victory:
                     self.wins += 1
-                elif self.selected:
+                elif self.selected and not self.selected.startswith(('random:', 'step_up:')):
                     self.failed[self.selected] = self.failed.get(self.selected, 0) + 1
                     if self.failed[self.selected] >= 2:
                         self.unresolved_rewards.add(self.selected)
@@ -694,11 +715,12 @@ class Worker:
             self.list_fingerprint = None
             self.list_stalls = 0
             return 3
-        if self.find('新たなバトルがオープン'):
+        if (self.find('新たなバトルがオープン')
+                or self.find('新しいバトルがオープンしました')):
             ok = self.find('OK', ymin=.5, exact=True)
             if ok:
                 self.tap_text(ok, '新しいバトル解放のお知らせを閉じる')
-                return 2
+            return 2
         return None
 
     def run(self):
@@ -752,7 +774,7 @@ class Worker:
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--max-battles', type=int, default=0,
-                        help='0: 未受領のバトルがなくなるまで継続')
+                        help='0: 回数制限なし。ゲーム画面で報酬の獲得状況を確認して終了')
     parser.add_argument('--battle-timeout', type=int, default=900)
     parser.add_argument('--reset-progress', action='store_true',
                         help='保存した探索記録を退避し、最初から探索する')
